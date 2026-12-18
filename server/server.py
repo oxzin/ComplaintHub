@@ -5,18 +5,15 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import errno
+import json
 import logging
 import socket
 import sys
 import threading
 import time
+from typing import Any
 
-from common.json_lines import (
-    LineTooLongError,
-    MalformedJsonError,
-    read_json_line,
-    write_json_line,
-)
+from common.json_lines import write_json_line
 from common.models import MAX_LINE_BYTES
 from server.protocol import ComplaintProtocol, error_response
 from server.repository import ComplaintRepository, SqliteComplaintRepository
@@ -27,8 +24,127 @@ DEFAULT_BACKLOG = 50
 DEFAULT_MAX_CLIENTS = 32
 DEFAULT_IDLE_TIMEOUT = 120.0
 ACCEPT_TIMEOUT = 0.2
+STOP_POLL_TIMEOUT = 0.2
+WRITE_TIMEOUT = 5.0
 
 logger = logging.getLogger("complainthub.server")
+
+
+class _ReadLineError(Exception):
+    """Internal framing error produced by _SocketLineReader."""
+
+    def __init__(self, code: str, message: str, *, drained: bool = True) -> None:
+        super().__init__(message)
+        self.code = code
+        self.drained = drained
+
+
+class _SocketLineReader:
+    """Interruptible buffered JSON-line reader backed directly by conn.recv().
+
+    Avoids makefile('rb') timeout poisoning on Windows where shutdown(SHUT_RDWR)
+    does not reliably wake another thread blocked inside readline().
+    """
+
+    def __init__(
+        self,
+        conn: socket.socket,
+        *,
+        max_bytes: int = MAX_LINE_BYTES,
+        poll_timeout: float = STOP_POLL_TIMEOUT,
+    ) -> None:
+        self._conn = conn
+        self._max_bytes = max_bytes
+        self._poll_timeout = poll_timeout
+        self._buf = bytearray()
+
+    def read_message(
+        self,
+        stop_event: threading.Event,
+        idle_timeout: float,
+    ) -> Any | None:
+        """Read and decode one JSON line, or return None on EOF or server stop."""
+        deadline = time.monotonic() + idle_timeout
+        draining = False
+
+        while True:
+            nl_idx = self._buf.find(b"\n")
+            if nl_idx != -1:
+                if draining:
+                    del self._buf[: nl_idx + 1]
+                    raise _ReadLineError(
+                        "LINE_TOO_LONG",
+                        f"Message exceeds {self._max_bytes} bytes limit.",
+                        drained=True,
+                    )
+                line_bytes = bytes(self._buf[: nl_idx + 1])
+                del self._buf[: nl_idx + 1]
+                if len(line_bytes) > self._max_bytes:
+                    raise _ReadLineError(
+                        "LINE_TOO_LONG",
+                        f"Message exceeds {self._max_bytes} bytes limit.",
+                        drained=True,
+                    )
+                return self._decode_json_line(line_bytes)
+
+            if not draining and len(self._buf) > self._max_bytes:
+                self._buf.clear()
+                draining = True
+
+            if stop_event.is_set():
+                return None
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Client idle timeout exceeded.")
+
+            self._conn.settimeout(min(self._poll_timeout, remaining))
+            try:
+                chunk = self._conn.recv(4096)
+            except TimeoutError:
+                if stop_event.is_set():
+                    return None
+                if time.monotonic() >= deadline:
+                    raise
+                continue
+
+            if not chunk:
+                if draining:
+                    raise _ReadLineError(
+                        "LINE_TOO_LONG",
+                        f"Message exceeds {self._max_bytes} bytes limit.",
+                        drained=False,
+                    )
+                return None
+
+            if draining:
+                drain_nl = chunk.find(b"\n")
+                if drain_nl != -1:
+                    self._buf.extend(chunk[drain_nl + 1 :])
+                    raise _ReadLineError(
+                        "LINE_TOO_LONG",
+                        f"Message exceeds {self._max_bytes} bytes limit.",
+                        drained=True,
+                    )
+            else:
+                self._buf.extend(chunk)
+
+    @staticmethod
+    def _decode_json_line(line_bytes: bytes) -> Any:
+        try:
+            text = line_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise _ReadLineError(
+                "MALFORMED_JSON", "Invalid UTF-8 encoding."
+            ) from exc
+        if not text.strip():
+            raise _ReadLineError("MALFORMED_JSON", "Empty JSON line.")
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise _ReadLineError(
+                "MALFORMED_JSON", "Invalid JSON syntax."
+            ) from exc
 
 
 class ComplaintServer:
@@ -121,7 +237,7 @@ class ComplaintServer:
         )
 
     def stop(self) -> None:
-        """Stop accepting, unblock active client threads, and shut down cleanly."""
+        """Stop accepting and wait for worker threads to exit via _stop_event."""
         self._stop_event.set()
 
         server_sock = self._server_socket
@@ -132,22 +248,12 @@ class ComplaintServer:
             except OSError:
                 pass
 
-        with self._clients_lock:
-            sockets_to_close = list(self._active_sockets)
-
-        # shutdown(SHUT_RDWR) wakes workers blocked in readline() without closing
-        # the descriptor underneath their makefile wrappers.
-        for conn in sockets_to_close:
-            try:
-                conn.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-
         accept_thread = self._accept_thread
         self._accept_thread = None
         if accept_thread is not None:
             accept_thread.join(timeout=2.0)
 
+        # Workers poll _stop_event every STOP_POLL_TIMEOUT and close their own sockets.
         pool = self._pool
         self._pool = None
         if pool is not None:
@@ -223,16 +329,19 @@ class ComplaintServer:
     def _handle_client(self, conn: socket.socket, addr: tuple[str, int]) -> None:
         peer = f"{addr[0]}:{addr[1]}"
         logger.info("Client connected: %s", peer)
+        reader = _SocketLineReader(conn, max_bytes=MAX_LINE_BYTES)
         try:
-            conn.settimeout(self._idle_timeout)
-            with conn, conn.makefile("rb") as rfile, conn.makefile("wb") as wfile:
+            with conn, conn.makefile("wb") as wfile:
                 while not self._stop_event.is_set():
                     try:
-                        message = read_json_line(rfile, max_bytes=MAX_LINE_BYTES)
-                    except LineTooLongError as exc:
+                        message = reader.read_message(
+                            self._stop_event, self._idle_timeout
+                        )
+                    except _ReadLineError as exc:
                         try:
+                            conn.settimeout(WRITE_TIMEOUT)
                             write_json_line(
-                                wfile, error_response("LINE_TOO_LONG", str(exc))
+                                wfile, error_response(exc.code, str(exc))
                             )
                         except OSError:
                             break
@@ -240,14 +349,6 @@ class ComplaintServer:
                             logger.warning(
                                 "Closing %s after undrained oversized line.", peer
                             )
-                            break
-                        continue
-                    except MalformedJsonError as exc:
-                        try:
-                            write_json_line(
-                                wfile, error_response("MALFORMED_JSON", str(exc))
-                            )
-                        except OSError:
                             break
                         continue
                     except TimeoutError:
@@ -260,7 +361,12 @@ class ComplaintServer:
                         break
 
                     if message is None:
-                        logger.info("Client disconnected cleanly: %s", peer)
+                        if self._stop_event.is_set():
+                            logger.info(
+                                "Closing %s due to server shutdown.", peer
+                            )
+                        else:
+                            logger.info("Client disconnected cleanly: %s", peer)
                         break
 
                     try:
@@ -275,6 +381,7 @@ class ComplaintServer:
                         should_close = False
 
                     try:
+                        conn.settimeout(WRITE_TIMEOUT)
                         write_json_line(wfile, response)
                     except OSError:
                         logger.info(
