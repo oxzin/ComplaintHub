@@ -62,6 +62,7 @@ Format:
 | `INVALID_INPUT` | Missing, empty, wrong-type, or over-limit field | Kept open |
 | `NOT_FOUND` | No complaint exists with the requested `id` | Kept open |
 | `SERVER_ERROR` | Internal server/database error (no stack trace leaked) | Kept open |
+| `SERVER_BUSY` | Server reached maximum concurrent client limit | Closed immediately |
 
 ## 4. Session State Machine
 
