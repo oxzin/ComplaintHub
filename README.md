@@ -1,6 +1,6 @@
 # ComplaintHub
 
-**ComplaintHub** is a desktop client-server complaint management application built with Python TCP sockets (`JSON Lines`), SQLite, and Tkinter (MVVM architecture) — evolved from *ComplaintCLI* for the **EF234302 Object-Oriented Programming** final project at Institut Teknologi Sepuluh Nopember (ITS).
+**ComplaintHub** is a desktop client-server complaint management application built with Python TCP sockets (`JSON Lines`), SQLite, and Tkinter (MVVM architecture) for the **EF234302 Object-Oriented Programming** final project at Institut Teknologi Sepuluh Nopember (ITS).
 
 Users and operators can submit, search, filter, resolve, and delete complaints concurrently against a centralized TCP server designed to handle both server-down and client-down failures cleanly.
 
